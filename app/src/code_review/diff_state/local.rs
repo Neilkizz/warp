@@ -565,6 +565,21 @@ impl LocalDiffStateModel {
         }
     }
 
+    /// Returns the loaded `GitDiffData` if the model is in the `Loaded` state
+    /// with a successful diff result. Used by the server to build sync
+    /// responses for already-loaded models.
+    pub fn get_loaded_diffs(&self) -> Option<&GitDiffData> {
+        match &self.state {
+            InternalDiffState::Loaded(diffs) => diffs.changes.as_ref().ok(),
+            _ => None,
+        }
+    }
+
+    /// Returns the current diff metadata, if available.
+    pub fn metadata(&self) -> Option<&DiffMetadata> {
+        self.metadata.as_ref()
+    }
+
     pub fn diff_mode(&self) -> DiffMode {
         self.mode.clone()
     }

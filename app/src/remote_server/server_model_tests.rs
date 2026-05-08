@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::super::diff_state_tracker::GlobalDiffStateModel;
 use super::super::proto::{Authenticate, Initialize};
 use super::super::protocol::RequestId;
 use super::super::server_buffer_tracker::ServerBufferTracker;
@@ -16,6 +17,7 @@ fn test_model() -> ServerModel {
         pending_file_ops: PendingFileOps::new(),
         auth: DaemonAuthContext::new(),
         buffers: ServerBufferTracker::new(),
+        diff_states: GlobalDiffStateModel::new(),
     }
 }
 

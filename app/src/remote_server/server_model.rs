@@ -18,19 +18,26 @@ use warp_files::{FileModel, FileModelEvent};
 use warp_util::content_version::ContentVersion;
 use warp_util::file::FileId;
 
+use super::diff_state_proto;
+use super::diff_state_tracker::{DiffModelKey, GlobalDiffStateModel};
 use super::proto::{
-    client_message, delete_file_response, resolve_conflict_response, run_command_response,
-    save_buffer_response, server_message, write_file_response, Abort, Authenticate, BufferEdit,
-    BufferUpdatedPush, ClientMessage, CloseBuffer, CodebaseIndexStatusesSnapshot, DeleteFile,
-    DeleteFileResponse, DeleteFileSuccess, ErrorCode, ErrorResponse, FailedFileRead,
-    FileContextProto, FileOperationError, Initialize, InitializeResponse, NavigatedToDirectory,
-    NavigatedToDirectoryResponse, OpenBuffer, OpenBufferResponse, ReadFileContextResponse,
-    ResolveConflict, ResolveConflictResponse, ResolveConflictSuccess, RunCommandError,
-    RunCommandErrorCode, RunCommandRequest, RunCommandResponse, RunCommandSuccess, SaveBuffer,
-    SaveBufferResponse, SaveBufferSuccess, ServerMessage, SessionBootstrapped, TextEdit, WriteFile,
-    WriteFileResponse, WriteFileSuccess,
+    client_message, delete_file_response, discard_files_response, get_diff_state_response,
+    resolve_conflict_response, run_command_response, save_buffer_response, server_message,
+    write_file_response, Abort, Authenticate, BufferEdit, BufferUpdatedPush, ClientMessage,
+    CloseBuffer, CodebaseIndexStatusesSnapshot, DeleteFile, DeleteFileResponse, DeleteFileSuccess,
+    DiffStateError, DiscardFilesResponse, DiscardFilesSuccess, ErrorCode, ErrorResponse,
+    FailedFileRead, FileContextProto, FileOperationError, GetDiffStateResponse, Initialize,
+    InitializeResponse, NavigatedToDirectory, NavigatedToDirectoryResponse, OpenBuffer,
+    OpenBufferResponse, ReadFileContextResponse, ResolveConflict, ResolveConflictResponse,
+    ResolveConflictSuccess, RunCommandError, RunCommandErrorCode, RunCommandRequest,
+    RunCommandResponse, RunCommandSuccess, SaveBuffer, SaveBufferResponse, SaveBufferSuccess,
+    ServerMessage, SessionBootstrapped, TextEdit, WriteFile, WriteFileResponse, WriteFileSuccess,
 };
 use super::server_buffer_tracker::{PendingBufferRequestKind, ServerBufferTracker};
+
+use crate::code_review::diff_state::{
+    DiffState, DiffStateModelEvent, GitDiffData, LocalDiffStateModel,
+};
 
 /// How long the daemon waits with no connections before exiting.
 pub const GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -207,6 +214,8 @@ pub struct ServerModel {
     /// Tracks open buffers, per-buffer connection sets, and pending async
     /// buffer requests (OpenBuffer, SaveBuffer).
     buffers: ServerBufferTracker,
+    /// Manages per-(repo, mode) diff state models and per-connection subscriptions.
+    diff_states: GlobalDiffStateModel,
 }
 
 impl Entity for ServerModel {
@@ -233,6 +242,7 @@ impl ServerModel {
             pending_file_ops: PendingFileOps::new(),
             auth: DaemonAuthContext::new(),
             buffers: ServerBufferTracker::new(),
+            diff_states: GlobalDiffStateModel::new(),
         };
         // Subscribe to FileModel and RepoMetadataModel events
         // file operation results and repo metadata pushes are forwarded to all
@@ -550,6 +560,12 @@ impl ServerModel {
         // Orphaned buffers (no connections left) are deallocated automatically.
         self.buffers.remove_connection(conn_id, ctx);
 
+        // Remove this connection from diff state subscriptions.
+        // Orphaned models (no subscribers) are dropped.
+        for orphaned_key in self.diff_states.deregister_connection(conn_id) {
+            self.diff_states.remove_model(&orphaned_key);
+        }
+
         let remaining = self.connection_senders.len();
         log::info!("Daemon: connection {conn_id} deregistered — {remaining} active remaining");
         if remaining == 0 {
@@ -650,10 +666,16 @@ impl ServerModel {
             Some(client_message::Message::ResolveConflict(msg)) => {
                 self.handle_resolve_conflict(msg, &request_id, conn_id, ctx)
             }
-            // TODO: implement diff state handlers
-            Some(client_message::Message::GetDiffState(_)) => return,
-            Some(client_message::Message::UnsubscribeDiffState(_)) => return,
-            Some(client_message::Message::DiscardFiles(_)) => return,
+            Some(client_message::Message::GetDiffState(msg)) => {
+                self.handle_get_diff_state(msg, &request_id, conn_id, ctx)
+            }
+            Some(client_message::Message::UnsubscribeDiffState(msg)) => {
+                self.handle_unsubscribe_diff_state(msg, conn_id);
+                return; // fire-and-forget notification
+            }
+            Some(client_message::Message::DiscardFiles(msg)) => {
+                self.handle_discard_files(msg, &request_id, ctx)
+            }
             None => {
                 log::warn!(
                     "Received ClientMessage with no message variant (request_id={request_id})"
@@ -1584,6 +1606,340 @@ impl ServerModel {
     ) {
         log::info!("Handling CloseBuffer path={} conn={conn_id}", msg.path);
         self.buffers.close_buffer(&msg.path, conn_id, ctx);
+    }
+
+    // ── Diff state handlers ─────────────────────────────────────────
+
+    /// Handles `GetDiffState` — subscribe to a (repo, mode) pair.
+    /// Creates a `LocalDiffStateModel` if one doesn't exist, subscribes the
+    /// connection, and responds with the current state (sync) or defers the
+    /// response until the model finishes loading (async).
+    fn handle_get_diff_state(
+        &mut self,
+        msg: super::proto::GetDiffState,
+        request_id: &RequestId,
+        conn_id: ConnectionId,
+        ctx: &mut ModelContext<Self>,
+    ) -> HandlerOutcome {
+        let Some(mode_proto) = &msg.mode else {
+            return HandlerOutcome::Sync(server_message::Message::GetDiffStateResponse(
+                GetDiffStateResponse {
+                    result: Some(get_diff_state_response::Result::Error(DiffStateError {
+                        message: "Missing mode in GetDiffState".to_string(),
+                    })),
+                },
+            ));
+        };
+        let mode = diff_state_proto::proto_to_diff_mode(mode_proto);
+
+        let std_path = match StandardizedPath::from_local_canonicalized(Path::new(&msg.repo_path)) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("Invalid repo_path for GetDiffState: {e}");
+                return HandlerOutcome::Sync(server_message::Message::GetDiffStateResponse(
+                    GetDiffStateResponse {
+                        result: Some(get_diff_state_response::Result::Error(DiffStateError {
+                            message: format!("Invalid repo_path: {e}"),
+                        })),
+                    },
+                ));
+            }
+        };
+
+        let key = DiffModelKey {
+            repo_path: std_path,
+            mode: mode.clone(),
+        };
+
+        log::info!(
+            "Handling GetDiffState repo={} mode={mode:?} (request_id={request_id})",
+            msg.repo_path
+        );
+
+        // Subscribe this connection.
+        self.diff_states.subscribe_connection(key.clone(), conn_id);
+
+        // Look up or create the model.
+        if let Some(model) = self.diff_states.get_model(&key) {
+            let model_ref = model.as_ref(ctx);
+            let state = model_ref.get();
+            match state {
+                DiffState::Loaded | DiffState::Error(_) | DiffState::NotInRepository => {
+                    // Model is in a terminal state — respond immediately.
+                    let repo_path_str = key.repo_path.to_string();
+                    let snapshot = diff_state_proto::build_diff_state_snapshot(
+                        &repo_path_str,
+                        &key.mode,
+                        model_ref.metadata(),
+                        &state,
+                        model_ref.get_loaded_diffs(),
+                    );
+                    HandlerOutcome::Sync(server_message::Message::GetDiffStateResponse(
+                        GetDiffStateResponse {
+                            result: Some(get_diff_state_response::Result::Snapshot(snapshot)),
+                        },
+                    ))
+                }
+                DiffState::Loading => {
+                    // Model is still loading — defer response.
+                    self.diff_states
+                        .add_pending_response(key, request_id.clone(), conn_id);
+                    HandlerOutcome::Async(None)
+                }
+            }
+        } else {
+            // Model doesn't exist — create it.
+            let repo_path_str = msg.repo_path.clone();
+            let model = ctx.add_model(|ctx| {
+                let mut m = LocalDiffStateModel::new(Some(repo_path_str), ctx);
+                m.set_diff_mode(mode, false, ctx);
+                m.set_code_review_metadata_refresh_enabled(true, ctx);
+                m
+            });
+
+            // Subscribe to events from this model.
+            let key_for_sub = key.clone();
+            ctx.subscribe_to_model(&model, move |me, event, ctx| {
+                me.handle_diff_state_model_event(&key_for_sub, event, ctx);
+            });
+
+            self.diff_states.insert_model(key.clone(), model);
+            self.diff_states
+                .add_pending_response(key, request_id.clone(), conn_id);
+            HandlerOutcome::Async(None)
+        }
+    }
+
+    /// Handles `UnsubscribeDiffState` — notification (fire-and-forget).
+    fn handle_unsubscribe_diff_state(
+        &mut self,
+        msg: super::proto::UnsubscribeDiffState,
+        conn_id: ConnectionId,
+    ) {
+        let Some(mode_proto) = &msg.mode else {
+            return;
+        };
+        let mode = diff_state_proto::proto_to_diff_mode(mode_proto);
+        let Ok(std_path) = StandardizedPath::from_local_canonicalized(Path::new(&msg.repo_path))
+        else {
+            return;
+        };
+
+        let key = DiffModelKey {
+            repo_path: std_path,
+            mode,
+        };
+
+        log::info!(
+            "Handling UnsubscribeDiffState repo={} mode={:?} conn={conn_id}",
+            msg.repo_path,
+            key.mode
+        );
+
+        let orphaned = self.diff_states.unsubscribe_connection(&key, conn_id);
+        if orphaned {
+            self.diff_states.remove_model(&key);
+        }
+    }
+
+    /// Dispatches a `DiffStateModelEvent` from a `LocalDiffStateModel` to the
+    /// appropriate proto message and sends it to subscribed connections.
+    fn handle_diff_state_model_event(
+        &mut self,
+        key: &DiffModelKey,
+        event: &DiffStateModelEvent,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let repo_path_str = key.repo_path.to_string();
+
+        match event {
+            DiffStateModelEvent::NewDiffsComputed(diffs) => {
+                // Convert GitDiffWithBaseContent → GitDiffData (drop content_at_head).
+                let diff_data: Option<GitDiffData> = diffs.as_ref().map(|d| d.as_ref().into());
+
+                // Read current state + metadata from the model for the snapshot.
+                let (state, metadata) = self
+                    .diff_states
+                    .get_model(key)
+                    .map(|m| {
+                        let r = m.as_ref(ctx);
+                        (r.get(), r.metadata().cloned())
+                    })
+                    .unwrap_or((DiffState::Loading, None));
+
+                let snapshot = diff_state_proto::build_diff_state_snapshot(
+                    &repo_path_str,
+                    &key.mode,
+                    metadata.as_ref(),
+                    &state,
+                    diff_data.as_ref(),
+                );
+
+                // Drain pending GetDiffState responses. These connections
+                // receive their initial snapshot as a GetDiffStateResponse
+                // (with request_id) and are excluded from the broadcast push
+                // below to avoid sending duplicate data.
+                let responded_conns: HashSet<ConnectionId> = self
+                    .diff_states
+                    .take_pending_responses(key)
+                    .into_iter()
+                    .map(|pending| {
+                        self.send_server_message(
+                            Some(pending.conn_id),
+                            Some(&pending.request_id),
+                            server_message::Message::GetDiffStateResponse(GetDiffStateResponse {
+                                result: Some(get_diff_state_response::Result::Snapshot(
+                                    snapshot.clone(),
+                                )),
+                            }),
+                        );
+                        pending.conn_id
+                    })
+                    .collect();
+
+                // Push to subscribers that didn't already get a response.
+                for conn_id in self.diff_states.subscribed_connections(key) {
+                    if !responded_conns.contains(&conn_id) {
+                        self.send_server_message(
+                            Some(conn_id),
+                            None,
+                            server_message::Message::DiffStateSnapshot(snapshot.clone()),
+                        );
+                    }
+                }
+            }
+            DiffStateModelEvent::MetadataRefreshed(metadata) => {
+                let update = diff_state_proto::build_diff_state_metadata_update(
+                    &repo_path_str,
+                    &key.mode,
+                    metadata,
+                );
+                self.send_to_diff_state_subscribers(
+                    key,
+                    server_message::Message::DiffStateMetadataUpdate(update),
+                );
+            }
+            DiffStateModelEvent::CurrentBranchChanged => {
+                // Push metadata only — diffs for the new branch haven't been
+                // computed yet. NewDiffsComputed follows with the actual diffs.
+                if let Some(model) = self.diff_states.get_model(key) {
+                    if let Some(metadata) = model.as_ref(ctx).metadata() {
+                        let update = diff_state_proto::build_diff_state_metadata_update(
+                            &repo_path_str,
+                            &key.mode,
+                            metadata,
+                        );
+                        self.send_to_diff_state_subscribers(
+                            key,
+                            server_message::Message::DiffStateMetadataUpdate(update),
+                        );
+                    }
+                }
+            }
+            DiffStateModelEvent::SingleFileUpdated { path, diff } => {
+                // Extract the FileDiff from the Arc<FileDiffAndContent> wrapper.
+                let file_diff = diff.as_ref().map(|d| &d.file_diff);
+                let metadata = self
+                    .diff_states
+                    .get_model(key)
+                    .and_then(|m| m.as_ref(ctx).metadata().cloned());
+                let delta = diff_state_proto::build_diff_state_file_delta(
+                    &repo_path_str,
+                    &key.mode,
+                    path,
+                    file_diff,
+                    metadata.as_ref(),
+                );
+                self.send_to_diff_state_subscribers(
+                    key,
+                    server_message::Message::DiffStateFileDelta(delta),
+                );
+            }
+        }
+    }
+
+    /// Handles `DiscardFilesRequest` — runs git restore/stash on the remote
+    /// filesystem for the specified files.
+    ///
+    /// The model's `discard_files` spawns async git operations internally.
+    /// On success it reloads diffs, which triggers `NewDiffsComputed` pushes
+    /// to subscribed connections. On failure it logs the error.
+    ///
+    /// We respond with success synchronously after delegating to the model,
+    /// since `discard_files` does not surface completion status to the caller.
+    fn handle_discard_files(
+        &mut self,
+        msg: super::proto::DiscardFilesRequest,
+        request_id: &RequestId,
+        ctx: &mut ModelContext<Self>,
+    ) -> HandlerOutcome {
+        log::info!(
+            "Handling DiscardFiles repo={} files={} (request_id={request_id})",
+            msg.repo_path,
+            msg.files.len()
+        );
+
+        if msg.files.is_empty() {
+            return HandlerOutcome::Sync(server_message::Message::DiscardFilesResponse(
+                DiscardFilesResponse {
+                    result: Some(discard_files_response::Result::Error(FileOperationError {
+                        message: "No files specified in DiscardFilesRequest".to_string(),
+                    })),
+                },
+            ));
+        }
+
+        let std_path = match StandardizedPath::from_local_canonicalized(Path::new(&msg.repo_path)) {
+            Ok(p) => p,
+            Err(e) => {
+                return HandlerOutcome::Sync(server_message::Message::DiscardFilesResponse(
+                    DiscardFilesResponse {
+                        result: Some(discard_files_response::Result::Error(FileOperationError {
+                            message: format!("Invalid repo_path: {e}"),
+                        })),
+                    },
+                ));
+            }
+        };
+
+        // Find a diff state model for this repo. We look across all modes since
+        // discard operates on the working directory regardless of diff mode.
+        let model = self.diff_states.find_model_for_repo(&std_path).cloned();
+
+        let Some(model) = model else {
+            return HandlerOutcome::Sync(server_message::Message::DiscardFilesResponse(
+                DiscardFilesResponse {
+                    result: Some(discard_files_response::Result::Error(FileOperationError {
+                        message: format!("No active diff state model for repo: {}", msg.repo_path),
+                    })),
+                },
+            ));
+        };
+
+        let file_infos: Vec<_> = msg
+            .files
+            .iter()
+            .map(diff_state_proto::proto_to_file_status_info)
+            .collect();
+
+        model.update(ctx, |m, ctx| {
+            m.discard_files(file_infos, msg.should_stash, msg.branch_name, ctx);
+        });
+
+        HandlerOutcome::Sync(server_message::Message::DiscardFilesResponse(
+            DiscardFilesResponse {
+                result: Some(discard_files_response::Result::Success(
+                    DiscardFilesSuccess {},
+                )),
+            },
+        ))
+    }
+
+    /// Sends a push message to all connections subscribed to the given diff state key.
+    fn send_to_diff_state_subscribers(&self, key: &DiffModelKey, message: server_message::Message) {
+        for conn_id in self.diff_states.subscribed_connections(key) {
+            self.send_server_message(Some(conn_id), None, message.clone());
+        }
     }
 }
 
